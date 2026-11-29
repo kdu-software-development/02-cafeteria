@@ -21,7 +21,7 @@ class Env:
         self.app=create_app({'TESTING':True,'SECRET_KEY':'test-only-secret','DATABASE':str(self.path),'NOW':lambda:self.at})
         seed_demo(self.path,BASE)
         self.sql('UPDATE menus SET reservation_capacity=?,reservation_open_at=?,reservation_close_at=?,cancel_close_at=?',(capacity,stamp(BASE-timedelta(hours=1)),stamp(BASE+timedelta(hours=1)),stamp(BASE+timedelta(hours=1))))
-        self.student=self.login('0000001');self.other=self.login('2221011');self.admin=self.login('admin')
+        self.student=self.login('0000001');self.other=self.login('0000002');self.admin=self.login('admin')
     def sql(self,sql,args=()):
         with closing(connect(self.path)) as db, db:
             cursor=db.execute(sql,args)
@@ -142,4 +142,5 @@ def run():
     (out/'test_results.json').write_text(json.dumps(RESULTS,ensure_ascii=False,indent=2),encoding='utf8')
     assert not any(r['status']=='실패' for r in RESULTS),json.dumps(RESULTS,ensure_ascii=False,indent=2)
 if __name__=='__main__':run()
+
 

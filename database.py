@@ -65,7 +65,7 @@ def seed_demo(path, at=None):
     start = at.replace(hour=0, minute=0, second=0)
     end = start + timedelta(days=1)
     with closing(connect(path)) as db, db:
-        for login, role in [('0000001','student'),('2221011','student'),('admin','admin')]:
+        for login, role in [('0000001','student'),('0000002','student'),('admin','admin')]:
             db.execute('INSERT OR IGNORE INTO users(login_id,password_hash,role) VALUES(?,?,?)',
                        (login, generate_password_hash('demo1234!'), role))
         if not db.execute('SELECT 1 FROM menus WHERE meal_date=?',(at.date().isoformat(),)).fetchone():
@@ -78,4 +78,5 @@ if __name__ == '__main__':
     init_database(path)
     seed_demo(path)
     print('개발용 DB 준비 완료:', path)
+
 
