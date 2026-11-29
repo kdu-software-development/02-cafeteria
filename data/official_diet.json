@@ -1,0 +1,207 @@
+{
+  "source_url": "https://www.kduniv.ac.kr/kor/CMS/DietMenuMgr/list.do?mCode=MN183&searchDietCategory=6",
+  "fetched_at": "2026-10-06T14:33:37+09:00",
+  "campus": "메트로폴캠퍼스(경기도 양주)",
+  "rows": [
+    {
+      "menu_date": "2026-10-05",
+      "meal_type": "조식",
+      "description": "대체공휴일",
+      "is_served": false
+    },
+    {
+      "menu_date": "2026-10-06",
+      "meal_type": "조식",
+      "description": "도시락",
+      "is_served": true
+    },
+    {
+      "menu_date": "2026-10-07",
+      "meal_type": "조식",
+      "description": "백미밥\n얼큰소고기무국\n언양식불고기\n콩자반\n매콤감자볶음\n배추김치",
+      "is_served": true
+    },
+    {
+      "menu_date": "2026-10-08",
+      "meal_type": "조식",
+      "description": "백미밥\n사골시래기국\n동그랑땡구이\n매콤무조림\n양념깻잎지\n배추김치",
+      "is_served": true
+    },
+    {
+      "menu_date": "2026-10-09",
+      "meal_type": "조식",
+      "description": "운영안함",
+      "is_served": false
+    },
+    {
+      "menu_date": "2026-10-05",
+      "meal_type": "중식",
+      "description": "대체공휴일",
+      "is_served": false
+    },
+    {
+      "menu_date": "2026-10-06",
+      "meal_type": "중식",
+      "description": "백미밥\n순두부짬뽕국\n고추마요순살치킨\n마늘쫑락교무침\n숙주미나리무침\n배추김치",
+      "is_served": true
+    },
+    {
+      "menu_date": "2026-10-07",
+      "meal_type": "중식",
+      "description": "제육비빔밥\n얼갈이된장국\n핫도그\n요구르트\n배추김치",
+      "is_served": true
+    },
+    {
+      "menu_date": "2026-10-08",
+      "meal_type": "중식",
+      "description": "치킨마요덮밥\n김치콩나물국\n쥬시쿨\n반달단무지\n배추김치",
+      "is_served": true
+    },
+    {
+      "menu_date": "2026-10-09",
+      "meal_type": "중식",
+      "description": "한글날",
+      "is_served": false
+    },
+    {
+      "menu_date": "2026-10-12",
+      "meal_type": "조식",
+      "description": "식단 미등록",
+      "is_served": false,
+      "source_url": "/static/diets/2026-10-12.pdf"
+    },
+    {
+      "menu_date": "2026-10-12",
+      "meal_type": "중식",
+      "description": "백미밥\n참치고추장찌개\n매운돈가스&소스\n마카로니샐러드\n무생채\n배추김치",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-12.pdf"
+    },
+    {
+      "menu_date": "2026-10-13",
+      "meal_type": "조식",
+      "description": "도시락",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-12.pdf"
+    },
+    {
+      "menu_date": "2026-10-13",
+      "meal_type": "중식",
+      "description": "백미밥\n콩나물맑은국\n춘천닭갈비\n비빔야채만두\n열무무침\n배추김치",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-12.pdf"
+    },
+    {
+      "menu_date": "2026-10-14",
+      "meal_type": "조식",
+      "description": "식단 미등록",
+      "is_served": false,
+      "source_url": "/static/diets/2026-10-12.pdf"
+    },
+    {
+      "menu_date": "2026-10-14",
+      "meal_type": "중식",
+      "description": "후리가케주먹밥\n탄탄멘\n쥬시쿨\n반달단무지\n배추김치",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-12.pdf"
+    },
+    {
+      "menu_date": "2026-10-15",
+      "meal_type": "조식",
+      "description": "식단 미등록",
+      "is_served": false,
+      "source_url": "/static/diets/2026-10-12.pdf"
+    },
+    {
+      "menu_date": "2026-10-15",
+      "meal_type": "중식",
+      "description": "백미밥\n순대국\n무말랭이무침\n부추겉절이\n깍두기",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-12.pdf"
+    },
+    {
+      "menu_date": "2026-10-16",
+      "meal_type": "조식",
+      "description": "운영안함",
+      "is_served": false,
+      "source_url": "/static/diets/2026-10-12.pdf"
+    },
+    {
+      "menu_date": "2026-10-16",
+      "meal_type": "중식",
+      "description": "백미밥\n우렁된장찌개\n제육볶음\n계란야채찜\n쌈채소\n배추김치",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-12.pdf"
+    },
+    {
+      "menu_date": "2026-10-19",
+      "meal_type": "조식",
+      "description": "식단 미등록",
+      "is_served": false,
+      "source_url": "/static/diets/2026-10-19.pdf"
+    },
+    {
+      "menu_date": "2026-10-19",
+      "meal_type": "중식",
+      "description": "백미밥\n단배추된장국\n훈제오리부추무침\n느타리두부장볶음\n방풍나물\n배추김치",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-19.pdf"
+    },
+    {
+      "menu_date": "2026-10-20",
+      "meal_type": "조식",
+      "description": "도시락",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-19.pdf"
+    },
+    {
+      "menu_date": "2026-10-20",
+      "meal_type": "중식",
+      "description": "백미밥\n부대찌개\n떡갈비파인애플찹스테이크\n핫타이나들샐러드\n치커리유자청무침\n배추김치",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-19.pdf"
+    },
+    {
+      "menu_date": "2026-10-21",
+      "meal_type": "조식",
+      "description": "식단 미등록",
+      "is_served": false,
+      "source_url": "/static/diets/2026-10-19.pdf"
+    },
+    {
+      "menu_date": "2026-10-21",
+      "meal_type": "중식",
+      "description": "참치야채비빔밥\n계란부추국\n츄러스\n반달단무지\n배추김치",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-19.pdf"
+    },
+    {
+      "menu_date": "2026-10-22",
+      "meal_type": "조식",
+      "description": "식단 미등록",
+      "is_served": false,
+      "source_url": "/static/diets/2026-10-19.pdf"
+    },
+    {
+      "menu_date": "2026-10-22",
+      "meal_type": "중식",
+      "description": "짜장밥\n해물짬뽕국\n군만두\n반달단무지\n배추김치",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-19.pdf"
+    },
+    {
+      "menu_date": "2026-10-23",
+      "meal_type": "조식",
+      "description": "운영안함",
+      "is_served": false,
+      "source_url": "/static/diets/2026-10-19.pdf"
+    },
+    {
+      "menu_date": "2026-10-23",
+      "meal_type": "중식",
+      "description": "해장라면세트 or 돈가스정식",
+      "is_served": true,
+      "source_url": "/static/diets/2026-10-19.pdf"
+    }
+  ]
+}

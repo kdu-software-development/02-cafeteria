@@ -1,260 +1,1299 @@
-"""학식 사전예약 웹서비스. 시간·소유자·상태 검증은 서버에서 수행한다."""
+# app.py
+
 import os
 import secrets
 import sqlite3
-from datetime import timedelta
+import hmac
+from datetime import datetime, date, time, timedelta
 from functools import wraps
-from pathlib import Path
-from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
+from time_utils import KST
+
+from flask import (
+    Flask,
+    Response,
+    abort,
+    flash,
+    g,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+
 from werkzeug.security import check_password_hash
-from database import connect, init_database, seed_demo, now_kst, stamp
 
-STATUS = {'reserved':'예약 완료','prepared':'준비 완료','received':'수령 완료','cancelled':'취소'}
+import config
+from qr_links import ticket_scan_url, valid_ticket_code
 
-class RuleError(Exception):
-    pass
+app = Flask(__name__)
 
-def create_app(config=None):
-    app = Flask(__name__)
-    app.config.update(DATABASE=str(Path(__file__).with_name('cafeteria.db')),
-                      SECRET_KEY=os.environ.get('CAFETERIA_SECRET_KEY'),
-                      SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
-                      MAX_CONTENT_LENGTH=65536, CONGESTION_WINDOW_MINUTES=10,
-                      CONGESTION_LOW=3, CONGESTION_HIGH=7, NOW=now_kst)
-    if config:
-        app.config.update(config)
-    if not app.config['SECRET_KEY']:
-        # 로컬 실행을 위한 지속 세션 키. 제출 압축에는 포함하지 않는다.
-        keyfile = Path(app.config['DATABASE']).with_suffix('.secret')
-        if not keyfile.exists():
-            keyfile.parent.mkdir(parents=True, exist_ok=True)
-            keyfile.write_text(secrets.token_hex(32), encoding='ascii')
-        app.config['SECRET_KEY'] = keyfile.read_text(encoding='ascii')
-    w,l,h = (app.config[k] for k in ['CONGESTION_WINDOW_MINUTES','CONGESTION_LOW','CONGESTION_HIGH'])
-    if not isinstance(w,(int,float)) or w<=0 or not isinstance(l,int) or not isinstance(h,int) or not 0<=l<h:
-        raise ValueError('혼잡도 기준은 W > 0, 0 ≤ L < H 정수로 설정하세요.')
-    init_database(app.config['DATABASE'])
+# Flask 세션 서명 및 CSRF 토큰 등에 사용하는 설정
+app.config["SECRET_KEY"] = config.SECRET_KEY
+app.config["DATABASE"] = config.DATABASE
 
-    def db():
-        if 'db' not in g:
-            g.db=connect(app.config['DATABASE'])
-        return g.db
+# 개발 환경에서도 세션 쿠키의 기본 보안 옵션을 적용합니다.
+app.config["SESSION_COOKIE_NAME"] = "kdu_dining_session"
+app.config["SESSION_COOKIE_PATH"] = "/"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=8)
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = False
+# 로컬 HTTP 테스트를 위해 Secure는 False입니다.
+# HTTPS 환경에서는 True로 변경해야 합니다.
 
-    @app.teardown_appcontext
-    def close_db(error=None):
-        connection=g.pop('db',None)
-        if connection:
-            connection.close()
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 3600
+from asset_utils import asset_url
+app.jinja_env.globals["asset_url"] = asset_url
 
-    @app.before_request
-    def authenticate():
-        g.user=db().execute('SELECT * FROM users WHERE id=?',(session['user_id'],)).fetchone() if 'user_id' in session else None
-        if 'csrf' not in session:
-            session['csrf']=secrets.token_urlsafe(24)
-        if request.method=='POST' and not secrets.compare_digest(session['csrf'], request.form.get('csrf','')):
-            abort(400, description='요청이 만료되었습니다. 화면을 새로고침하고 다시 시도하세요.')
+# ---------------------------------------------------------
+# 시간 관련 함수
+# ---------------------------------------------------------
 
-    def role_required(role):
-        def decorate(fn):
-            @wraps(fn)
-            def wrapped(*args,**kwargs):
-                if not g.user:
-                    return redirect(url_for('login'))
-                if g.user['role']!=role:
-                    abort(403,description='이 기능에 접근할 권한이 없습니다.')
-                return fn(*args,**kwargs)
-            return wrapped
-        return decorate
+def now_kst():
+    """현재 한국 시간의 timezone-aware datetime을 반환합니다."""
+    return datetime.now(KST)
 
-    def time_now():
-        return app.config['NOW']()
+def now_kst_text():
+    """현재 한국 시간을 DB 저장용 문자열로 반환합니다."""
+    return now_kst().replace(tzinfo=None).isoformat(timespec="seconds")
 
-    def notify(connection,rid,event,message,at):
-        # 수신자는 요청값이 아니라 예약 소유자로 결정한다.
-        uid=connection.execute('SELECT user_id FROM reservations WHERE id=?',(rid,)).fetchone()['user_id']
-        connection.execute('INSERT INTO notifications(user_id,reservation_id,event_type,message,created_at) VALUES(?,?,?,?,?)',
-                           (uid,rid,event,message,at))
+def parse_menu_datetime(menu_date, menu_time):
+    """메뉴 날짜와 HH:MM 문자열을 한국 시간 기준 datetime으로 변환합니다."""
+    d = date.fromisoformat(menu_date)
+    t = time.fromisoformat(menu_time)
+    return datetime.combine(d, t)
 
-    def atomic(action):
-        connection=db()
+def format_datetime(value):
+    """DB에 저장된 날짜시간 문자열을 화면에 보기 좋게 표시합니다."""
+    if not value:
+        return "-"
+
+    try:
+        dt = datetime.fromisoformat(value)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return value
+
+app.jinja_env.filters["datetime"] = format_datetime
+
+# ---------------------------------------------------------
+# DB 관련 함수
+# ---------------------------------------------------------
+
+def get_db():
+    """현재 요청에서 사용할 SQLite 연결을 생성하거나 재사용합니다."""
+    if "db" not in g:
+        g.db = sqlite3.connect(
+            app.config["DATABASE"],
+            timeout=10,
+        )
+        g.db.row_factory = sqlite3.Row
+
+        # 외래키를 반드시 활성화합니다.
+        g.db.execute("PRAGMA foreign_keys = ON")
+
+        # 동시에 여러 요청이 들어왔을 때 잠시 기다립니다.
+        g.db.execute("PRAGMA busy_timeout = 10000")
+
+    return g.db
+
+@app.teardown_appcontext
+def close_db(exception=None):
+    """요청이 끝나면 SQLite 연결을 닫습니다."""
+    db = g.pop("db", None)
+
+    if db is not None:
+        db.close()
+
+def begin_write_transaction():
+    """예약 등 중요한 변경 작업을 위해 즉시 쓰기 트랜잭션을 시작합니다."""
+    get_db().execute("BEGIN IMMEDIATE")
+
+# ---------------------------------------------------------
+# 인증 / 권한 관련 함수
+# ---------------------------------------------------------
+
+def login_required(view):
+    """로그인한 사용자만 접근할 수 있도록 검사하는 데코레이터입니다."""
+
+    @wraps(view)
+    def wrapped_view(*args, **kwargs):
+        if "user_id" not in session:
+            flash("로그인이 필요합니다.")
+            return redirect(url_for("login"))
+
+        return view(*args, **kwargs)
+
+    return wrapped_view
+
+def role_required(role):
+    """특정 역할만 접근할 수 있도록 검사하는 데코레이터를 생성합니다."""
+
+    def decorator(view):
+        @wraps(view)
+        def wrapped_view(*args, **kwargs):
+            if "user_id" not in session:
+                flash("로그인이 필요합니다.")
+                return redirect(url_for("login"))
+
+            if session.get("role") != role:
+                abort(403)
+
+            return view(*args, **kwargs)
+
+        return wrapped_view
+
+    return decorator
+
+def current_user():
+    """현재 로그인한 사용자 정보를 반환합니다."""
+    if "user_id" not in session:
+        return None
+
+    return get_db().execute(
+        """
+        SELECT id, username, role
+        FROM users
+        WHERE id = ?
+        """,
+        (session["user_id"],),
+    ).fetchone()
+
+# ---------------------------------------------------------
+# CSRF 관련 함수
+# ---------------------------------------------------------
+
+def get_csrf_token():
+    """세션에 CSRF 토큰이 없으면 새로 생성하여 반환합니다."""
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_urlsafe(32)
+
+    return session["csrf_token"]
+
+@app.context_processor
+def inject_csrf_token():
+    """모든 Jinja 템플릿에서 CSRF 토큰을 사용할 수 있게 합니다."""
+    return {"csrf_token": get_csrf_token(), "demo_mode": config.DEMO_MODE}
+
+@app.before_request
+def diagnose_mobile_auth():
+    if not config.AUTH_DIAGNOSTICS or not request.path.startswith("/admin") or "user_id" in session:
+        return
+    cookie = request.cookies.get(app.config["SESSION_COOKIE_NAME"])
+    reason = "cookie_missing"
+    if cookie:
         try:
-            # 마지막 수량 조회부터 저장까지 다른 쓰기 요청과 직렬화한다.
-            connection.execute('BEGIN IMMEDIATE')
-            result=action(connection)
-            connection.commit()
-            return result
-        except Exception:
-            connection.rollback()
-            raise
+            serializer = app.session_interface.get_signing_serializer(app)
+            payload = serializer.loads(cookie, max_age=int(app.permanent_session_lifetime.total_seconds()))
+            reason = "cookie_valid_without_login" if "user_id" not in payload else "cookie_valid_session_missing"
+        except Exception as error:
+            reason = "cookie_invalid_" + type(error).__name__
+    print("[AUTH-DIAG] ip=" + str(request.remote_addr) + " reason=" + reason + " browser=" + request.user_agent.string, flush=True)
 
-    def do_action(action,success,destination):
-        try:
-            result=atomic(action)
-            flash(success,'success')
-            return redirect(result or destination)
-        except RuleError as exc:
-            flash(str(exc),'error')
-        except sqlite3.Error:
-            app.logger.exception('DB 처리 실패: 전체 변경 취소')
-            flash('저장 중 오류가 발생하여 전체 처리를 취소했습니다. 다시 확인해 주세요.','error')
-        return redirect(destination)
+@app.before_request
+def protect_post_requests():
+    """모든 POST 요청에 CSRF 토큰이 있는지 검증합니다."""
+    # Static assets never create or refresh an anonymous session.
+    if request.endpoint == "static":
+        return
+    # 먼저 토큰이 존재하도록 합니다.
+    get_csrf_token()
 
-    def congestion():
-        at=time_now();begin=at-timedelta(minutes=app.config['CONGESTION_WINDOW_MINUTES'])
-        count=db().execute("SELECT COUNT(*) FROM reservations WHERE status='received' AND received_at>=? AND received_at<=?",(stamp(begin),stamp(at))).fetchone()[0]
-        label='여유' if count<=app.config['CONGESTION_LOW'] else '보통' if count<=app.config['CONGESTION_HIGH'] else '혼잡'
-        return {'count':count,'label':label,'window':app.config['CONGESTION_WINDOW_MINUTES']}
+    if request.method != "POST":
+        return
 
-    @app.context_processor
-    def common():
-        return dict(status_labels=STATUS, csrf=session.get('csrf',''), current_user=g.get('user'))
+    sent_token = request.form.get("csrf_token", "")
+    saved_token = session.get("csrf_token", "")
 
-    @app.route('/')
-    def index():
-        if not g.user:
-            return redirect(url_for('login'))
-        return redirect(url_for('admin' if g.user['role']=='admin' else 'menus'))
+    if not sent_token or not saved_token:
+        abort(400, description="CSRF 토큰이 없습니다.")
 
-    @app.route('/login',methods=['GET','POST'])
-    def login():
-        """FR-01: 등록 계정의 비밀번호 해시를 확인하고 세션을 발급한다."""
-        if request.method=='POST':
-            user=db().execute('SELECT * FROM users WHERE login_id=?',(request.form.get('login_id','').strip(),)).fetchone()
-            if user and check_password_hash(user['password_hash'], request.form.get('password','')):
-                session.clear();session.update(user_id=user['id'],csrf=secrets.token_urlsafe(24))
-                return redirect(url_for('index'))
-            flash('학번·계정 또는 비밀번호가 올바르지 않습니다.','error')
-        return render_template('login.html',title='로그인')
+    if not hmac.compare_digest(sent_token, saved_token):
+        abort(400, description="잘못된 CSRF 토큰입니다.")
 
-    @app.post('/logout')
-    def logout():
-        session.clear()
+# ---------------------------------------------------------
+# 알림 관련 함수
+# ---------------------------------------------------------
+
+def create_notification(db, student_id, reservation_id, event_type, message):
+    """예약 이벤트에 대한 인앱 알림을 생성합니다.
+
+    UNIQUE(reservation_id, event_type) 제약 때문에
+    동일 예약의 동일 이벤트 알림은 한 번만 생성됩니다.
+    """
+    db.execute(
+        """
+        INSERT INTO notifications
+            (student_id, reservation_id, event_type, message, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            student_id,
+            reservation_id,
+            event_type,
+            message,
+            now_kst_text(),
+        ),
+    )
+
+# ---------------------------------------------------------
+# 혼잡도 관련 함수
+# ---------------------------------------------------------
+
+def get_crowding():
+    """최근 수령 완료 건수를 기준으로 예상 혼잡도를 계산합니다.
+
+    실제 식당 내부 사람 수를 측정하는 기능이 아닙니다.
+    """
+    current = now_kst().replace(tzinfo=None)
+    start = current - timedelta(minutes=config.CROWD_WINDOW_MINUTES)
+
+    start_text = start.isoformat(timespec="seconds")
+    end_text = current.isoformat(timespec="seconds")
+
+    row = get_db().execute(
+        """
+        SELECT COUNT(*) AS count
+        FROM reservations
+        WHERE status = '수령 완료'
+          AND received_at >= ?
+          AND received_at <= ?
+        """,
+        (start_text, end_text),
+    ).fetchone()
+
+    count = row["count"]
+
+    if count <= config.CROWD_LOW:
+        level = "여유"
+    elif count <= config.CROWD_HIGH:
+        level = "보통"
+    else:
+        level = "혼잡"
+
+    return {
+        "count": count,
+        "level": level,
+        "window": config.CROWD_WINDOW_MINUTES,
+        "low": config.CROWD_LOW,
+        "high": config.CROWD_HIGH,
+    }
+
+# ---------------------------------------------------------
+# 기본 페이지
+# ---------------------------------------------------------
+
+@app.get("/")
+def index():
+    """로그인 상태와 역할에 따라 적절한 첫 화면으로 이동합니다."""
+    if "user_id" not in session:
+        return redirect(url_for("login"))
+
+    if session.get("role") == "admin":
+        return redirect(url_for("admin_dashboard"))
+
+    return redirect(url_for("student_dashboard"))
+
+# ---------------------------------------------------------
+# 로그인 / 로그아웃
+# ---------------------------------------------------------
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    """등록된 학생 또는 관리자의 로그인을 처리합니다."""
+
+    if request.method == "GET":
+        return render_template("login.html")
+
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+
+    if not username or not password:
+        flash("아이디와 비밀번호를 입력하세요.")
+        return render_template("login.html")
+
+    user = get_db().execute(
+        """
+        SELECT id, username, password_hash, role
+        FROM users
+        WHERE username = ?
+        """,
+        (username,),
+    ).fetchone()
+
+    if user is None or not check_password_hash(
+        user["password_hash"],
+        password,
+    ):
+        flash("아이디 또는 비밀번호가 올바르지 않습니다.")
+        return render_template("login.html")
+
+    # Preserve only a validated scanned code across login; it never grants permission.
+    scanned_code = session.get("pending_ticket_code", "")
+    # 로그인 성공 시 기존 세션 정보를 제거하여 세션 고정 공격을 줄입니다.
+    session.clear()
+
+    session.permanent = True
+    session["user_id"] = user["id"]
+    session["username"] = user["username"]
+    session["role"] = user["role"]
+
+    # 로그인 전 CSRF 토큰을 새 세션에 다시 설정합니다.
+    # 이후 요청에서 다시 검증할 수 있도록 합니다.
+    session["csrf_token"] = secrets.token_urlsafe(32)
+
+    flash("로그인되었습니다.")
+
+    if user["role"] == "admin":
+        if valid_ticket_code(scanned_code):
+            session["scanned_ticket_code"] = scanned_code
+            return redirect(url_for("admin_dashboard", _anchor="receive"))
+        return redirect(url_for("admin_dashboard"))
+
+    return redirect(url_for("student_dashboard"))
+
+@app.post("/logout")
+@login_required
+def logout():
+    """로그아웃하고 세션을 삭제합니다."""
+    session.clear()
+    flash("로그아웃되었습니다.")
+    return redirect(url_for("login"))
+
+# ---------------------------------------------------------
+# 학생 - 오늘의 메뉴
+# ---------------------------------------------------------
+
+@app.get("/student")
+@role_required("student")
+def student_dashboard():
+    """학생에게 오늘의 메뉴, 예약 가능 상태, 잔여 수량, 알림을 보여줍니다."""
+    today = request.args.get('date', now_kst().date().isoformat())
+    try:
+        selected_day = date.fromisoformat(today)
+    except ValueError:
+        abort(400)
+
+    menus = get_db().execute(
+        """
+        SELECT
+            m.*,
+            COALESCE(
+                SUM(
+                    CASE
+                        WHEN r.status <> '취소' THEN r.quantity
+                        ELSE 0
+                    END
+                ),
+                0
+            ) AS reserved_quantity
+        FROM menus m
+        LEFT JOIN reservations r
+            ON r.menu_id = m.id
+        WHERE m.menu_date = ?
+        GROUP BY m.id
+        ORDER BY m.start_time
+        """,
+        (today,),
+    ).fetchall()
+
+    current = now_kst().replace(tzinfo=None)
+    own_reservations = {
+        row["menu_id"]: row for row in get_db().execute(
+            "SELECT r.id, r.menu_id, r.status FROM reservations r JOIN menus m ON m.id=r.menu_id WHERE r.student_id=? AND r.status <> '취소' AND m.menu_date=?",
+            (session["user_id"], today),
+        ).fetchall()
+    }
+    menu_list = []
+
+    for menu in menus:
+        start = parse_menu_datetime(
+            menu["menu_date"],
+            config.RESERVATION_WINDOWS[menu["meal_type"]][0],
+        )
+        end = parse_menu_datetime(
+            menu["menu_date"],
+            config.RESERVATION_WINDOWS[menu["meal_type"]][1],
+        )
+
+        remaining = max(
+            0,
+            menu["total_quantity"] - menu["reserved_quantity"],
+        )
+
+        is_time_available = config.DEMO_MODE or start <= current < end
+        is_available = bool(menu["is_served"]) and is_time_available and remaining > 0 and menu["id"] not in own_reservations
+
+        menu_list.append(
+            {
+                "menu": menu,
+                "remaining": remaining,
+                "is_time_available": is_time_available,
+                "is_available": is_available,
+                "own_reservation_id": own_reservations[menu["id"]]["id"] if menu["id"] in own_reservations else None,
+                "own_status": own_reservations[menu["id"]]["status"] if menu["id"] in own_reservations else None,
+                "is_before_start": current < start,
+            }
+        )
+
+    notifications = get_db().execute(
+        """
+        SELECT n.*, r.status AS reservation_status
+        FROM notifications n
+        JOIN reservations r
+            ON r.id = n.reservation_id
+        WHERE n.student_id = ?
+        ORDER BY n.created_at DESC, n.id DESC
+        LIMIT 20
+        """,
+        (session["user_id"],),
+    ).fetchall()
+
+    return render_template(
+        "student.html",
+        menus=menu_list,
+        notifications=notifications,
+        crowd=get_crowding(),
+        now=current,
+        selected_date=today,
+        previous_date=(selected_day-timedelta(days=1)).isoformat() if selected_day > date.min else None,
+        next_date=(selected_day+timedelta(days=1)).isoformat() if selected_day < date.max else None,
+        source_url=config.DIET_SOURCE_URL,
+        meal_windows=config.RESERVATION_WINDOWS,
+    )
+
+# ---------------------------------------------------------
+# 학생 - 예약
+# ---------------------------------------------------------
+
+@app.post("/reserve/<int:menu_id>")
+@role_required("student")
+def reserve(menu_id):
+    """메뉴 예약을 수행합니다.
+
+    예약 시간 → 중복 예약 → 잔여 수량 순서로 검증합니다.
+    예약, 식권, 예약 완료 알림을 하나의 DB 트랜잭션으로 처리합니다.
+    """
+    db = get_db()
+    student_id = session["user_id"]
+    return_date = now_kst().date().isoformat()
+
+    try:
+        # 동시 예약 요청에서 같은 수량을 동시에 사용하는 것을 막습니다.
+        begin_write_transaction()
+
+        menu = db.execute(
+            """
+            SELECT *
+            FROM menus
+            WHERE id = ?
+            """,
+            (menu_id,),
+        ).fetchone()
+
+        if menu is None:
+            raise ValueError("존재하지 않는 메뉴입니다.")
+        return_date = menu["menu_date"]
+        if not menu["is_served"]:
+            raise ValueError("운영하지 않는 식단은 예약할 수 없습니다.")
+
+        current = now_kst().replace(tzinfo=None)
+
+        start = parse_menu_datetime(
+            menu["menu_date"],
+            config.RESERVATION_WINDOWS[menu["meal_type"]][0],
+        )
+        end = parse_menu_datetime(
+            menu["menu_date"],
+            config.RESERVATION_WINDOWS[menu["meal_type"]][1],
+        )
+
+        # 1. 예약 가능 시간 검증
+        if not config.DEMO_MODE and not (start <= current < end):
+            raise ValueError(
+                "현재는 해당 메뉴의 예약 가능 시간이 아닙니다."
+            )
+
+        # 2. 동일 학생·동일 메뉴의 취소되지 않은 예약 검증
+        duplicate = db.execute(
+            """
+            SELECT id, status
+            FROM reservations
+            WHERE student_id = ?
+              AND menu_id = ?
+              AND status <> '취소'
+            LIMIT 1
+            """,
+            (student_id, menu_id),
+        ).fetchone()
+
+        if duplicate:
+            raise ValueError(
+                "이미 해당 메뉴에 취소되지 않은 예약이 있습니다."
+            )
+
+        # 3. 잔여 수량 검증
+        quantity_row = db.execute(
+            """
+            SELECT COALESCE(SUM(quantity), 0) AS reserved_quantity
+            FROM reservations
+            WHERE menu_id = ?
+              AND status <> '취소'
+            """,
+            (menu_id,),
+        ).fetchone()
+
+        reserved_quantity = quantity_row["reserved_quantity"]
+        remaining = menu["total_quantity"] - reserved_quantity
+
+        if remaining <= 0:
+            raise ValueError("예약 가능한 잔여 수량이 없습니다.")
+
+        created_at = now_kst_text()
+
+        # 예약 저장
+        cursor = db.execute(
+            """
+            INSERT INTO reservations
+                (
+                    student_id,
+                    menu_id,
+                    status,
+                    quantity,
+                    created_at
+                )
+            VALUES (?, ?, '예약 완료', 1, ?)
+            """,
+            (
+                student_id,
+                menu_id,
+                created_at,
+            ),
+        )
+
+        reservation_id = cursor.lastrowid
+
+        # 고유 식권 발급
+        ticket_code = secrets.token_urlsafe(18)
+
+        db.execute(
+            """
+            INSERT INTO tickets
+                (reservation_id, code, issued_at)
+            VALUES (?, ?, ?)
+            """,
+            (
+                reservation_id,
+                ticket_code,
+                created_at,
+            ),
+        )
+
+        # 예약 완료 알림 생성
+        create_notification(
+            db,
+            student_id,
+            reservation_id,
+            "예약완료",
+            f"{menu['name']} 예약이 완료되었습니다.",
+        )
+
+        # 예약 + 식권 + 알림을 한꺼번에 확정
+        db.commit()
+
+        flash("예약이 완료되었습니다.")
+        return redirect(
+            url_for(
+                "ticket",
+                reservation_id=reservation_id,
+            )
+        )
+
+    except ValueError as exc:
+        # 사용자에게 알려줄 검증 실패
+        db.rollback()
+        flash(str(exc))
+        return redirect(url_for("student_dashboard", date=return_date))
+
+    except sqlite3.IntegrityError:
+        # UNIQUE 등의 DB 제약도 전체 작업을 롤백합니다.
+        db.rollback()
+        flash("예약 처리 중 중복 또는 데이터 오류가 발생했습니다.")
+        return redirect(url_for("student_dashboard", date=return_date))
+
+    except Exception:
+        # 예상하지 못한 오류가 발생하면 전체 작업을 취소합니다.
+        db.rollback()
+        app.logger.exception("예약 처리 오류")
+        flash("예약 처리 중 오류가 발생했습니다.")
+        return redirect(url_for("student_dashboard", date=return_date))
+
+# ---------------------------------------------------------
+# 학생 - 예약 내역
+# ---------------------------------------------------------
+
+@app.get("/reservations")
+@role_required("student")
+def reservations():
+    """로그인한 학생 본인의 예약 내역만 조회합니다."""
+    try:
+        page = max(1, int(request.args.get('page', '1')))
+    except ValueError:
+        abort(400)
+    total = get_db().execute('SELECT COUNT(*) FROM reservations WHERE student_id=?', (session['user_id'],)).fetchone()[0]
+    pages = max(1, (total + 19) // 20)
+    page = min(page, pages)
+    current = now_kst().replace(tzinfo=None)
+    rows = get_db().execute(
+        """
+        SELECT
+            r.*,
+            m.menu_date,
+            m.name AS menu_name,
+            m.start_time,
+            m.end_time,
+            m.cancel_deadline,
+            t.code AS ticket_code
+        FROM reservations r
+        JOIN menus m
+            ON m.id = r.menu_id
+        LEFT JOIN tickets t
+            ON t.reservation_id = r.id
+        WHERE r.student_id = ?
+        ORDER BY m.menu_date DESC, r.created_at DESC, r.id DESC
+        LIMIT 20 OFFSET ?
+        """,
+        (session["user_id"], (page - 1) * 20),
+    ).fetchall()
+
+    return render_template(
+        "reservations.html",
+        reservations=rows,
+        page=page, pages=pages, total=total,
+        can_cancel={row["id"]: row["status"] in ("예약 완료", "준비 완료")
+                    and (config.DEMO_MODE or current < parse_menu_datetime(row["menu_date"], row["cancel_deadline"]))
+                    for row in rows},
+    )
+
+# ---------------------------------------------------------
+# 학생 - 예약 취소
+# ---------------------------------------------------------
+
+@app.post("/reservations/<int:reservation_id>/cancel")
+@role_required("student")
+def cancel_reservation(reservation_id):
+    """본인 예약의 취소 가능 여부를 확인하고 취소합니다."""
+
+    db = get_db()
+
+    try:
+        begin_write_transaction()
+
+        reservation = db.execute(
+            """
+            SELECT
+                r.*,
+                m.name AS menu_name,
+                m.menu_date,
+                m.cancel_deadline
+            FROM reservations r
+            JOIN menus m
+                ON m.id = r.menu_id
+            WHERE r.id = ?
+              AND r.student_id = ?
+            """,
+            (
+                reservation_id,
+                session["user_id"],
+            ),
+        ).fetchone()
+
+        # 예약 소유자 확인
+        if reservation is None:
+            raise ValueError("본인의 예약만 취소할 수 있습니다.")
+
+        # 현재 상태 확인
+        if reservation["status"] not in ("예약 완료", "준비 완료"):
+            raise ValueError(
+                "현재 상태에서는 예약을 취소할 수 없습니다."
+            )
+
+        current = now_kst().replace(tzinfo=None)
+
+        cancel_deadline = parse_menu_datetime(
+            reservation["menu_date"],
+            reservation["cancel_deadline"],
+        )
+
+        # '마감 시각 이전'만 허용합니다.
+        # 정확히 마감 시각인 경우에도 취소할 수 없습니다.
+        if not config.DEMO_MODE and current >= cancel_deadline:
+            raise ValueError("예약 취소 마감 시간이 지났습니다.")
+
+        db.execute(
+            """
+            UPDATE reservations
+            SET status = '취소',
+                cancelled_at = ?
+            WHERE id = ?
+              AND student_id = ?
+              AND status IN ('예약 완료', '준비 완료')
+            """,
+            (
+                now_kst_text(),
+                reservation_id,
+                session["user_id"],
+            ),
+        )
+
+        db.commit()
+
+        # 요구사항상 취소 시 별도 인앱 알림은 만들지 않습니다.
+        flash("예약이 취소되었습니다.")
+
+    except ValueError as exc:
+        db.rollback()
+        flash(str(exc))
+
+    except Exception:
+        db.rollback()
+        app.logger.exception("예약 취소 오류")
+        flash("예약 취소 중 오류가 발생했습니다.")
+
+    return redirect(url_for("reservations"))
+
+# ---------------------------------------------------------
+# 학생 - 식권
+# ---------------------------------------------------------
+
+@app.get("/ticket/<int:reservation_id>")
+@role_required("student")
+def ticket(reservation_id):
+    """로그인한 학생이 본인의 식권만 조회할 수 있도록 합니다."""
+    row = get_db().execute(
+        """
+        SELECT
+            r.*,
+            m.menu_date,
+            m.name AS menu_name,
+            m.description AS menu_description,
+            m.meal_type,
+            m.cancel_deadline,
+            u.username AS student_number,
+            m.start_time,
+            m.end_time,
+            t.code AS ticket_code,
+            t.issued_at
+        FROM reservations r
+        JOIN menus m
+            ON m.id = r.menu_id
+        JOIN users u ON u.id = r.student_id
+        JOIN tickets t
+            ON t.reservation_id = r.id
+        WHERE r.id = ?
+          AND r.student_id = ?
+        """,
+        (
+            reservation_id,
+            session["user_id"],
+        ),
+    ).fetchone()
+
+    if row is None:
+        abort(404)
+
+    return render_template(
+        "ticket.html",
+        reservation=row,
+    )
+
+# ---------------------------------------------------------
+# 관리자 - 예약 현황
+# ---------------------------------------------------------
+
+def find_ticket_details(code):
+    if not valid_ticket_code(code):
+        return None
+    return get_db().execute("""
+        SELECT r.id, r.status, r.prepared_at, r.received_at,
+               u.username, m.menu_date, m.name AS menu_name, m.meal_type
+        FROM tickets t JOIN reservations r ON r.id=t.reservation_id
+        JOIN users u ON u.id=r.student_id JOIN menus m ON m.id=r.menu_id
+        WHERE t.code=?
+    """, (code,)).fetchone()
+
+
+@app.get("/admin")
+@role_required("admin")
+def admin_dashboard():
+    """관리자가 날짜와 메뉴별 예약 현황을 확인합니다."""
+
+    scanned_code = session.pop('scanned_ticket_code', '')
+    scanned_ticket = find_ticket_details(scanned_code)
+    selected_date = request.args.get(
+        "date",
+        now_kst().date().isoformat(),
+    )
+
+    if scanned_ticket:
+        selected_date = scanned_ticket['menu_date']
+
+    # HTML date 입력값 형식이 맞지 않으면 오늘로 복구합니다.
+    try:
+        date.fromisoformat(selected_date)
+    except ValueError:
+        selected_date = now_kst().date().isoformat()
+
+    menus = get_db().execute(
+        """
+        SELECT
+            m.*,
+            COALESCE(
+                SUM(
+                    CASE
+                        WHEN r.status <> '취소'
+                        THEN r.quantity
+                        ELSE 0
+                    END
+                ),
+                0
+            ) AS reserved_quantity,
+            COALESCE(
+                SUM(
+                    CASE
+                        WHEN r.status = '예약 완료'
+                        THEN 1
+                        ELSE 0
+                    END
+                ),
+                0
+            ) AS reservation_completed_count,
+            COALESCE(
+                SUM(
+                    CASE
+                        WHEN r.status = '준비 완료'
+                        THEN 1
+                        ELSE 0
+                    END
+                ),
+                0
+            ) AS prepared_count,
+            COALESCE(
+                SUM(
+                    CASE
+                        WHEN r.status = '수령 완료'
+                        THEN 1
+                        ELSE 0
+                    END
+                ),
+                0
+            ) AS received_count,
+            COALESCE(
+                SUM(
+                    CASE
+                        WHEN r.status = '취소'
+                        THEN 1
+                        ELSE 0
+                    END
+                ),
+                0
+            ) AS cancelled_count
+        FROM menus m
+        LEFT JOIN reservations r
+            ON r.menu_id = m.id
+        WHERE m.menu_date = ?
+        GROUP BY m.id
+        ORDER BY m.start_time
+        """,
+        (selected_date,),
+    ).fetchall()
+
+    reservations_for_date = get_db().execute(
+        """
+        SELECT
+            r.*,
+            u.username,
+            m.menu_date,
+            m.name AS menu_name,
+            t.code AS ticket_code
+        FROM reservations r
+        JOIN users u
+            ON u.id = r.student_id
+        JOIN menus m
+            ON m.id = r.menu_id
+        LEFT JOIN tickets t
+            ON t.reservation_id = r.id
+        WHERE m.menu_date = ?
+        ORDER BY m.name, r.created_at
+        """,
+        (selected_date,),
+    ).fetchall()
+
+    return render_template(
+        "admin.html",
+        selected_date=selected_date,
+        menus=menus,
+        reservations=reservations_for_date,
+        scanned_ticket_code=scanned_code,
+        scanned_ticket=scanned_ticket,
+    )
+
+# ---------------------------------------------------------
+# 관리자 - 준비 완료
+# ---------------------------------------------------------
+
+@app.get('/ticket/<int:reservation_id>/qr.svg')
+@role_required('student')
+def ticket_qr(reservation_id):
+    row = get_db().execute("SELECT t.code, r.status FROM tickets t JOIN reservations r ON r.id=t.reservation_id WHERE r.id=? AND r.student_id=?", (reservation_id, session['user_id'])).fetchone()
+    if row is None:
+        abort(404)
+    if row['status'] in ('취소', '수령 완료'):
+        abort(410)
+    from qr_ticket import make_ticket_qr
+    scan_url = ticket_scan_url(row['code'], request.host_url, config.PUBLIC_URL)
+    response = Response(make_ticket_qr(scan_url), mimetype='image/svg+xml')
+    response.headers['Cache-Control'] = 'no-store, private'
+    return response
+
+
+@app.get('/admin/scan')
+def scan_ticket_link():
+    """Opening a QR link only fills the admin form; pickup still requires a POST."""
+    code = request.args.get('code', '')
+    if not valid_ticket_code(code):
+        abort(400)
+    if 'user_id' not in session:
+        session['pending_ticket_code'] = code
+        flash('식권 QR을 읽었습니다. 관리자 로그인 후 코드가 자동 입력됩니다.')
         return redirect(url_for('login'))
+    if session.get('role') != 'admin':
+        abort(403)
+    session['scanned_ticket_code'] = code
+    return redirect(url_for('admin_dashboard', _anchor='receive'))
 
-    @app.get('/menus')
-    @role_required('student')
-    def menus():
-        """FR-02·FR-10: 오늘 메뉴의 잔여 수량과 수령 기록 기준 예상값 표시."""
-        at=stamp(time_now());today=time_now().date().isoformat()
-        rows=db().execute("SELECT m.*,m.reservation_capacity-(SELECT COUNT(*) FROM reservations r WHERE r.menu_id=m.id AND r.status!='cancelled') remaining FROM menus m WHERE meal_date=? ORDER BY m.id",(today,)).fetchall()
-        return render_template('menus.html',title='오늘의 메뉴',menus=rows,at=at,today=today,congestion=congestion())
 
-    @app.post('/reserve/<int:menu_id>')
-    @role_required('student')
-    def reserve(menu_id):
-        """FR-03·FR-05·FR-09: 시간→중복→수량 검증 후 예약·식권·알림 저장."""
-        def action(connection):
-            menu=connection.execute('SELECT * FROM menus WHERE id=?',(menu_id,)).fetchone()
-            if not menu:raise RuleError('존재하지 않는 메뉴입니다.')
-            at=stamp(time_now())
-            if not menu['reservation_open_at']<=at<menu['reservation_close_at']:
-                raise RuleError('예약 가능 시간이 아닙니다.')
-            if connection.execute("SELECT 1 FROM reservations WHERE user_id=? AND menu_id=? AND status!='cancelled'",(g.user['id'],menu_id)).fetchone():
-                raise RuleError('동일 메뉴에 중복 예약할 수 없습니다.')
-            used=connection.execute("SELECT COUNT(*) FROM reservations WHERE menu_id=? AND status!='cancelled'",(menu_id,)).fetchone()[0]
-            if used>=menu['reservation_capacity']:raise RuleError('예약 수량이 마감되었습니다.')
-            rid=connection.execute("INSERT INTO reservations(user_id,menu_id,status,reserved_at) VALUES(?,?,'reserved',?)",(g.user['id'],menu_id,at)).lastrowid
-            connection.execute('INSERT INTO tickets(reservation_id,ticket_code,issued_at) VALUES(?,?,?)',(rid,secrets.token_hex(8).upper(),at))
-            notify(connection,rid,'reservation_completed',menu['name']+' 예약 완료',at)
-            return url_for('ticket',rid=rid)
-        return do_action(action,'예약이 완료되었습니다.',url_for('menus'))
+@app.after_request
+def protect_scan_response(response):
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    response.headers['X-Frame-Options'] = 'SAMEORIGIN'
+    if request.endpoint == 'static':
+        if request.args.get('v'):
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+    else:
+        response.headers['Cache-Control'] = 'no-store, private'
+    return response
 
-    @app.get('/history')
-    @role_required('student')
-    def history():
-        """FR-06: 로그인한 학생 자신의 현재·과거 예약을 조회한다."""
-        rows=db().execute('SELECT r.*,m.name,m.meal_date,m.cancel_close_at FROM reservations r JOIN menus m ON m.id=r.menu_id WHERE r.user_id=? ORDER BY r.id DESC',(g.user['id'],)).fetchall()
-        return render_template('history.html',title='예약 내역',reservations=rows,at=stamp(time_now()))
 
-    @app.post('/cancel/<int:rid>')
-    @role_required('student')
-    def cancel(rid):
-        """FR-04: 본인 예약의 상태와 마감 시각을 검증하고 취소한다."""
-        def action(connection):
-            row=connection.execute('SELECT r.*,m.cancel_close_at FROM reservations r JOIN menus m ON m.id=r.menu_id WHERE r.id=?',(rid,)).fetchone()
-            if not row or row['user_id']!=g.user['id']:raise RuleError('본인 예약만 취소할 수 있습니다.')
-            if row['status'] not in ['reserved','prepared']:raise RuleError('이미 취소되었거나 수령 완료되어 취소할 수 없습니다.')
-            at=stamp(time_now())
-            if at>=row['cancel_close_at']:raise RuleError('취소 가능 시간이 아닙니다.')
-            connection.execute("UPDATE reservations SET status='cancelled',cancelled_at=? WHERE id=?",(at,rid))
-        return do_action(action,'예약이 취소되었습니다.',url_for('history'))
+@app.get('/admin/menus')
+@role_required('admin')
+def manage_menus():
+    selected = request.args.get('date', now_kst().date().isoformat())
+    try:
+        selected = date.fromisoformat(selected).isoformat()
+    except ValueError:
+        abort(400)
+    menus = get_db().execute("SELECT m.*, (SELECT coalesce(sum(r.quantity),0) FROM reservations r WHERE r.menu_id=m.id AND r.status<>'취소') AS active_quantity FROM menus m WHERE m.menu_date=? ORDER BY m.start_time", (selected,)).fetchall()
+    edit = request.args.get('edit')
+    editing = None
+    if edit:
+        editing = next((m for m in menus if str(m['id']) == edit), None)
+        if editing is None:
+            abort(404)
+    return render_template('admin_menus.html', selected_date=selected, menus=menus, editing=editing)
 
-    @app.get('/ticket/<int:rid>')
-    @role_required('student')
-    def ticket(rid):
-        """FR-05: 본인의 예약 식권만 표시하고 취소·사용 상태도 함께 안내."""
-        row=db().execute('SELECT r.*,m.name,m.meal_date,t.ticket_code,t.issued_at FROM reservations r JOIN menus m ON m.id=r.menu_id JOIN tickets t ON t.reservation_id=r.id WHERE r.id=? AND r.user_id=?',(rid,g.user['id'])).fetchone()
-        if not row:abort(404,description='조회할 수 있는 본인 식권이 없습니다.')
-        return render_template('ticket.html',title='예약 식권',ticket=row)
 
-    @app.get('/notifications')
-    @role_required('student')
-    def notifications():
-        """FR-09: 현재 로그인 학생에게만 예약·준비 이벤트 알림을 표시한다."""
-        rows=db().execute('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC',(g.user['id'],)).fetchall()
-        return render_template('notifications.html',title='알림함',notifications=rows)
+@app.post('/admin/menus/save')
+@role_required('admin')
+def save_menu():
+    db = get_db()
+    selected = request.form.get('menu_date', '')
+    try:
+        selected = date.fromisoformat(selected).isoformat()
+        meal = request.form.get('meal_type', '')
+        if meal not in config.RESERVATION_WINDOWS:
+            raise ValueError('조식 또는 중식을 선택하세요.')
+        description = request.form.get('description', '').strip()
+        served = request.form.get('is_served') == '1'
+        quantity = int(request.form.get('total_quantity', ''))
+        if quantity < 0 or quantity > 10000:
+            raise ValueError('수량은 0~10000 사이로 입력하세요.')
+        if len(description) > 3000 or (served and not description):
+            raise ValueError('운영하는 식단은 음식 목록을 3000자 이내로 입력하세요.')
+        begin_write_transaction()
+        old = db.execute('SELECT id FROM menus WHERE menu_date=? AND meal_type=?', (selected,meal)).fetchone()
+        active = db.execute("SELECT coalesce(sum(quantity),0) FROM reservations WHERE menu_id=? AND status<>'취소'", (old['id'],)).fetchone()[0] if old else 0
+        if quantity < active or (not served and active):
+            raise ValueError('유효한 예약이 있습니다. 예약 수량보다 공급량을 줄이거나 운영을 중단할 수 없습니다.')
+        start, end = config.RESERVATION_WINDOWS[meal]
+        values = (meal+' 식단', description if served else '운영안함', int(served), '', now_kst().isoformat(timespec='seconds'), start, end, end, quantity if served else 0)
+        if old:
+            db.execute('UPDATE menus SET name=?,description=?,is_served=?,source_url=?,fetched_at=?,start_time=?,end_time=?,cancel_deadline=?,total_quantity=? WHERE id=?', (*values,old['id']))
+        else:
+            db.execute('INSERT INTO menus(name,description,is_served,source_url,fetched_at,start_time,end_time,cancel_deadline,total_quantity,menu_date,meal_type) VALUES(?,?,?,?,?,?,?,?,?,?,?)', (*values,selected,meal))
+        db.commit()
+        flash('식단을 저장했습니다. 학생 화면에 바로 반영됩니다.')
+    except (ValueError, TypeError) as exc:
+        db.rollback()
+        flash('식단 저장 실패: '+str(exc))
+    return redirect(url_for('manage_menus', date=selected if len(selected)==10 else now_kst().date().isoformat()))
 
-    @app.get('/admin')
-    @role_required('admin')
-    def admin():
-        """FR-07: 날짜·메뉴별 유효 예약 인원·수량과 준비·수령 상태 조회."""
-        date=request.args.get('date',time_now().date().isoformat())
-        rows=db().execute('SELECT r.*,m.name,m.meal_date,u.login_id FROM reservations r JOIN menus m ON m.id=r.menu_id JOIN users u ON u.id=r.user_id WHERE m.meal_date=? ORDER BY m.id,r.id',(date,)).fetchall()
-        totals=db().execute("SELECT m.id,m.name,m.reservation_capacity,COUNT(CASE WHEN r.status!='cancelled' THEN r.id END) active,COUNT(DISTINCT CASE WHEN r.status!='cancelled' THEN r.user_id END) students,COUNT(CASE WHEN r.status='prepared' THEN r.id END) prepared,COUNT(CASE WHEN r.status='received' THEN r.id END) received FROM menus m LEFT JOIN reservations r ON r.menu_id=m.id WHERE m.meal_date=? GROUP BY m.id ORDER BY m.id",(date,)).fetchall()
-        return render_template('admin.html',title='관리자 예약 현황',date=date,reservations=rows,totals=totals)
 
-    @app.post('/prepare/<int:rid>')
-    @role_required('admin')
-    def prepare(rid):
-        """FR-08·FR-09: 예약 완료만 준비 완료로 변경하고 학생 알림 저장."""
-        def action(connection):
-            row=connection.execute('SELECT r.*,m.name FROM reservations r JOIN menus m ON m.id=r.menu_id WHERE r.id=?',(rid,)).fetchone()
-            if not row or row['status']!='reserved':raise RuleError('예약 완료 상태만 준비 완료 처리할 수 있습니다. 상태는 변경하지 않았습니다.')
-            at=stamp(time_now())
-            connection.execute("UPDATE reservations SET status='prepared',prepared_at=? WHERE id=?",(at,rid))
-            notify(connection,rid,'meal_prepared',row['name']+' 준비 완료 · 식권을 제시해 주세요.',at)
-        return do_action(action,'준비 완료 처리와 알림 생성을 완료했습니다.',url_for('admin'))
+@app.post('/admin/diet/sync')
+@role_required('admin')
+def sync_official_diet():
+    from diet_sync import fetch_diet, store_diet
+    try:
+        rows = fetch_diet()
+        db = get_db()
+        begin_write_transaction()
+        summary = store_diet(db, rows)
+        db.commit()
+        flash(f"공식 식단 갱신: 신규 {summary['inserted']}건, 수정 {summary['updated']}건. "
+              f"관리자 수정 {summary['kept_manual']}건과 예약된 식단 {summary['kept_reserved']}건은 유지했습니다.")
+    except Exception:
+        get_db().rollback()
+        flash('공식 식단을 가져오지 못했습니다. 기존 식단을 유지합니다.')
+    return redirect(url_for('manage_menus'))
 
-    def find_ticket(code):
-        return db().execute('SELECT r.*,m.name,m.meal_date,u.login_id,t.ticket_code FROM tickets t JOIN reservations r ON r.id=t.reservation_id JOIN menus m ON m.id=r.menu_id JOIN users u ON u.id=r.user_id WHERE t.ticket_code=?',(code,)).fetchone()
 
-    @app.route('/admin/ticket',methods=['GET','POST'])
-    @role_required('admin')
-    def check_ticket():
-        """FR-08: 제시 식권 조회 결과와 사용 가능 상태를 관리자에게 표시."""
-        row=None
-        if request.method=='POST':
-            row=find_ticket(request.form.get('ticket_code','').strip().upper())
-            if not row:flash('존재하지 않는 식권입니다. 수령 처리를 거부합니다.','error')
-            elif row['status']=='cancelled':flash('취소된 예약의 식권입니다. 수령 처리를 거부합니다.','error')
-            elif row['status']=='received':flash('이미 사용된 식권입니다. 중복 수령을 거부합니다.','error')
-        return render_template('check_ticket.html',title='식권 확인 및 수령 처리',ticket=row)
+@app.post("/admin/reservations/<int:reservation_id>/prepare")
+@role_required("admin")
+def prepare_reservation(reservation_id):
+    """예약 완료 상태의 예약을 준비 완료 상태로 변경합니다.
 
-    @app.post('/receive')
-    @role_required('admin')
-    def receive():
-        """FR-08: 취소·중복 수령을 차단하고 수령 시각을 한 번 기록한다."""
-        code=request.form.get('ticket_code','').strip().upper()
-        def action(connection):
-            row=find_ticket(code)
-            if not row:raise RuleError('존재하지 않는 식권입니다. 수령 처리를 거부합니다.')
-            if row['status']=='cancelled':raise RuleError('유효하지 않은 예약 식권입니다. 수령 처리를 거부합니다.')
-            if row['status']=='received':raise RuleError('이미 사용된 식권입니다. 중복 수령을 거부합니다.')
-            if row['status'] not in ['reserved','prepared']:raise RuleError('유효하지 않은 예약입니다.')
-            connection.execute("UPDATE reservations SET status='received',received_at=? WHERE id=?",(stamp(time_now()),row['id']))
-        return do_action(action,'수령 완료 처리했습니다. 학생에게 식사를 전달해 주세요.',url_for('check_ticket'))
+    상태 변경과 준비 완료 알림 생성을 하나의 트랜잭션으로 처리합니다.
+    """
 
-    @app.errorhandler(400)
-    @app.errorhandler(403)
-    @app.errorhandler(404)
-    @app.errorhandler(413)
-    def error(exc):
-        return render_template('error.html',title='요청 안내',message=exc.description),exc.code
+    db = get_db()
+    return_date = now_kst().date().isoformat()
 
-    app.congestion=congestion
-    return app
+    try:
+        begin_write_transaction()
 
-if __name__=='__main__':
-    app=create_app()
-    seed_demo(app.config['DATABASE'])
-    app.run(host=os.environ.get('CAFETERIA_HOST','127.0.0.1'),port=int(os.environ.get('CAFETERIA_PORT','5000')),debug=False)
+        reservation = db.execute(
+            """
+            SELECT
+                r.*,
+                m.name AS menu_name,
+                m.menu_date
+            FROM reservations r
+            JOIN menus m
+                ON m.id = r.menu_id
+            WHERE r.id = ?
+            """,
+            (reservation_id,),
+        ).fetchone()
+
+        if reservation is None:
+            raise ValueError("존재하지 않는 예약입니다.")
+
+        return_date = reservation["menu_date"]
+        if reservation["status"] != "예약 완료":
+            raise ValueError(
+                "예약 완료 상태인 예약만 준비 완료 처리할 수 있습니다."
+            )
+
+        prepared_at = now_kst_text()
+
+        db.execute(
+            """
+            UPDATE reservations
+            SET status = '준비 완료',
+                prepared_at = ?
+            WHERE id = ?
+              AND status = '예약 완료'
+            """,
+            (
+                prepared_at,
+                reservation_id,
+            ),
+        )
+
+        create_notification(
+            db,
+            reservation["student_id"],
+            reservation_id,
+            "준비완료",
+            f"{reservation['menu_name']} 준비가 완료되었습니다.",
+        )
+
+        db.commit()
+
+        flash("준비 완료 처리되었습니다.")
+
+    except ValueError as exc:
+        db.rollback()
+        flash(str(exc))
+
+    except sqlite3.IntegrityError:
+        db.rollback()
+        flash("준비 완료 알림 중복 또는 데이터 오류가 발생했습니다.")
+
+    except Exception:
+        db.rollback()
+        app.logger.exception("준비 완료 처리 오류")
+        flash("준비 완료 처리 중 오류가 발생했습니다.")
+
+    scanned_code = request.form.get('return_ticket_code', '')
+    scanned_ticket = find_ticket_details(scanned_code)
+    if scanned_ticket and scanned_ticket['id'] == reservation_id:
+        session['scanned_ticket_code'] = scanned_code
+        return redirect(url_for('admin_dashboard', _anchor='receive'))
+    return redirect(url_for('admin_dashboard', date=return_date))
+
+# ---------------------------------------------------------
+# 관리자 - 수령 완료
+# ---------------------------------------------------------
+
+@app.post("/admin/receive")
+@role_required("admin")
+def receive_ticket():
+    """관리자가 식권 코드를 확인하고 수령 완료 처리합니다.
+
+    검증 순서:
+    1. 식권 존재 여부
+    2. 연결된 예약의 유효 상태
+    3. 이미 수령 완료되었는지
+    """
+
+    code = request.form.get("ticket_code", "").strip()
+
+    if not code:
+        flash("식권 코드를 입력하세요.")
+        return redirect(url_for("admin_dashboard", _anchor="receive"))
+
+    db = get_db()
+
+    try:
+        begin_write_transaction()
+
+        # 1. 식권 존재 여부 확인
+        ticket_row = db.execute(
+            """
+            SELECT
+                t.id AS ticket_id,
+                t.code,
+                r.id AS reservation_id,
+                r.student_id,
+                r.status,
+                r.received_at
+            FROM tickets t
+            LEFT JOIN reservations r
+                ON r.id = t.reservation_id
+            WHERE t.code = ?
+            """,
+            (code,),
+        ).fetchone()
+
+        if ticket_row is None:
+            raise ValueError("존재하지 않는 식권입니다.")
+
+        # 연결 예약이 없으면 유효하지 않은 식권입니다.
+        if ticket_row["reservation_id"] is None:
+            raise ValueError("연결된 예약이 없는 식권입니다.")
+
+        # 2. 예약 상태 확인
+        if ticket_row["status"] == "취소":
+            raise ValueError("취소된 식권은 사용할 수 없습니다.")
+
+        if ticket_row["status"] not in ("준비 완료", "예약 완료"):
+            if ticket_row["status"] == "수령 완료":
+                # 아래의 3번 검증에서 별도로 처리할 수 있지만
+                # 요구사항의 검증 순서를 명확하게 하기 위해 상태를 확인합니다.
+                pass
+            else:
+                raise ValueError("현재 수령할 수 없는 예약입니다.")
+
+        # 3. 이미 수령 완료인지 확인
+        if ticket_row["status"] == "수령 완료":
+            raise ValueError("이미 사용된 식권입니다.")
+
+        received_at = now_kst_text()
+
+        # 준비 완료된 식권만 실제 수령 처리합니다.
+        if ticket_row["status"] != "준비 완료":
+            raise ValueError(
+                "아직 준비 완료되지 않은 예약입니다."
+            )
+
+        # 조건을 다시 WHERE에 넣어 중복 요청에서도 한 번만 변경되게 합니다.
+        cursor = db.execute(
+            """
+            UPDATE reservations
+            SET status = '수령 완료',
+                received_at = ?
+            WHERE id = ?
+              AND status = '준비 완료'
+            """,
+            (
+                received_at,
+                ticket_row["reservation_id"],
+            ),
+        )
+
+        if cursor.rowcount != 1:
+            raise ValueError(
+                "이미 처리되었거나 수령할 수 없는 예약입니다."
+            )
+
+        db.commit()
+
+        flash("수령 완료 처리되었습니다.")
+
+    except ValueError as exc:
+        db.rollback()
+        flash(str(exc))
+
+    except Exception:
+        db.rollback()
+        app.logger.exception("수령 처리 오류")
+        flash("수령 처리 중 오류가 발생했습니다.")
+
+    checked = find_ticket_details(code)
+    if checked and checked['status'] != '수령 완료':
+        session['scanned_ticket_code'] = code
+    return redirect(url_for('admin_dashboard', date=checked['menu_date'] if checked else None, _anchor='receive'))
+
+# ---------------------------------------------------------
+# 개발 실행
+# ---------------------------------------------------------
+
+
+@app.template_filter("status_class")
+def status_class(value):
+    """한글 예약 상태를 공백 없는 화면 스타일 코드로 변환합니다."""
+    return {"예약 완료": "reserved", "준비 완료": "prepared", "수령 완료": "received", "취소": "cancelled"}.get(value, "neutral")
+
+@app.errorhandler(400)
+@app.errorhandler(403)
+@app.errorhandler(404)
+@app.errorhandler(405)
+@app.errorhandler(410)
+@app.errorhandler(413)
+@app.errorhandler(500)
+def friendly_error(error):
+    """오류 코드를 유지하면서 한글 안내와 복귀 경로를 제공합니다."""
+    messages = {400: "요청을 확인할 수 없습니다. 화면을 새로 열고 다시 시도해 주세요.",
+                403: "이 화면에 접근할 권한이 없습니다.",
+                404: "요청한 페이지 또는 본인의 식권을 찾을 수 없습니다.",
+                405: "화면의 버튼을 이용해 요청해 주세요.",
+                410: "취소되었거나 이미 사용한 식권입니다.",
+                413: "입력한 내용이 너무 큽니다. 음식 목록과 입력 내용을 줄여 주세요.",
+                500: "처리 중 문제가 발생했습니다. 잠시 후 다시 시도해 주세요."}
+    return render_template("error.html", code=error.code, message=messages[error.code]), error.code
+
+
+if __name__ == "__main__":
+    from init_db import create_database
+    create_database()
+    # 개발용 서버입니다.
+    # 실제 서비스에서는 Flask 개발 서버를 사용하지 않습니다.
+    app.run(
+        host="0.0.0.0",
+        port=config.PORT,
+        debug=False,
+    )

@@ -1,4 +1,44 @@
-<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }} · 교내 학식</title><link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}"></head><body>
-<header><div class="header-inner"><a class="brand" href="{{ url_for('index') }}">교내 학식 <span>사전예약</span></a>{% if current_user %}<div class="account">{{ current_user.login_id }} · {{ '학생' if current_user.role=='student' else '관리자' }}<form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="text-button">로그아웃</button></form></div>{% endif %}</div>
-{% if current_user %}<nav>{% if current_user.role=='student' %}<a href="{{ url_for('menus') }}">오늘의 메뉴</a><a href="{{ url_for('history') }}">예약 내역</a><a href="{{ url_for('notifications') }}">알림함</a>{% else %}<a href="{{ url_for('admin') }}">예약 현황</a><a href="{{ url_for('check_ticket') }}">식권 확인</a>{% endif %}</nav>{% endif %}</header>
-<main>{% for kind,msg in get_flashed_messages(with_categories=true) %}<div class="message {{ kind }}" role="status">{{ msg }}</div>{% endfor %}{% block content %}{% endblock %}</main><footer>교내 학식 사전 예약 서비스 · PC와 스마트폰 웹 이용</footer></body></html>
+{% macro csrf() -%}<input type="hidden" name="csrf_token" value="{{ csrf_token }}">{%- endmacro %}
+{% macro badge(status) -%}<span class="badge {{ status|status_class }}">{{ status }}</span>{%- endmacro %}
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}학식 사전예약{% endblock %} · 경동대학교</title>
+<link rel="icon" href="{{ asset_url('kdu_logo.png') }}">
+<link rel="stylesheet" href="{{ asset_url('style.css') }}">
+<link rel="stylesheet" href="{{ asset_url('ui-polish.css') }}">
+<script defer src="{{ asset_url('app.js') }}"></script></head>
+<body class="{% if request.endpoint == 'login' %}login-page{% endif %}">
+<a class="skip-link" href="#main">본문으로 바로가기</a>
+<div class="utility"><div class="shell"><span>취업사관학교 · KYUNGDONG UNIVERSITY</span><span>교내 학식 사전예약 <i></i> 과제용 웹서비스</span></div></div>
+<header class="header"><div class="shell header-inner">
+<a class="brand" href="{{ url_for('index') }}"><img src="{{ asset_url('kdu_logo.png') }}" alt="경동대학교 로고"><span><em>취업사관학교</em><b>경동대학교</b><small>KYUNGDONG UNIVERSITY</small></span></a>
+{% if session.get('user_id') %}
+<nav aria-label="주 메뉴">
+{% if session.role == 'student' %}
+<a class="{{ 'active' if request.endpoint=='student_dashboard' }}" href="{{ url_for('student_dashboard') }}">오늘의 메뉴</a>
+<a class="{{ 'active' if request.endpoint in ['reservations','ticket'] }}" href="{{ url_for('reservations') }}">예약 내역·식권</a>
+<a href="{{ url_for('student_dashboard') }}#notifications">내 알림</a>
+{% else %}<a class="{{ 'active' if request.endpoint=='admin_dashboard' }}" href="{{ url_for('admin_dashboard') }}">예약 현황</a><a class="{{ 'active' if request.endpoint=='manage_menus' }}" href="{{ url_for('manage_menus') }}">식단 관리</a><a href="{{ url_for('admin_dashboard') }}#receive">식권 수령 처리</a>{% endif %}
+</nav>
+<div class="account"><span><b>{{ session.username }}</b> <small>{{ '관리자' if session.role=='admin' else '학생' }}</small></span>
+<form method="post" action="{{ url_for('logout') }}">{{ csrf() }}<button class="logout" type="submit">로그아웃</button></form></div>
+{% else %}<span class="header-label">메트로폴캠퍼스 <b>학식 사전예약</b></span>{% endif %}
+</div></header>
+<main id="main" class="shell main">
+{% if demo_mode %}<div class="demo-mode-banner" role="status"><b>과제 시연 모드</b><span>날짜·시간에 관계없이 예약·취소할 수 있습니다. 운영 여부와 수량 제한은 적용됩니다.</span></div>{% endif %}
+{% with messages=get_flashed_messages() %}{% if messages %}<div class="flash-list" role="status" aria-live="polite">{% for message in messages %}<div class="flash">{{ message }}</div>{% endfor %}</div>{% endif %}{% endwith %}
+{% block content %}{% endblock %}
+</main>
+<footer class="university-footer">
+<div class="footer-links"><div class="shell"><a href="https://www.kduniv.ac.kr/kor/" target="_blank" rel="noopener">경동대학교 홈페이지 ↗</a><a href="{{ source_url|default('https://www.kduniv.ac.kr/kor/CMS/DietMenuMgr/list.do?mCode=MN183&searchDietCategory=6',true) }}" target="_blank" rel="noopener">공식 식단 안내 ↗</a><a href="{{ url_for('index') }}">학식 사전예약</a><a href="#main">맨 위로 ↑</a></div></div>
+<div class="shell university-footer-content">
+<a class="brand footer-brand" href="{{ url_for('index') }}"><img src="{{ asset_url('kdu_logo.png') }}" alt="경동대학교 로고"><span><b>경동대학교</b><small>KYUNGDONG UNIVERSITY</small></span></a>
+<div class="campus-grid">
+<section><h2>METROPOL CAMPUS</h2><p>메트로폴캠퍼스 · 양주</p><address>(11458) 경기도 양주시 경동대학로 27<br>Tel. 031-869-9900 · Fax. 031-869-9909</address></section>
+<section><h2>STUDENT DINING</h2><p>학생식당 · 충효관 2층</p><address>식당 문의 <a href="tel:0318699745">031-869-9745</a></address><p>식사: 조식 09:00–10:00 · 중식 12:00–13:20<br>예약·취소 마감: 조식 09:40 · 중식 13:00</p></section>
+<section><h2>CAMPUS SERVICE</h2><p>메뉴 확인 · 사전예약 · 식권 조회</p><p>예약 소식과 준비 완료 알림을<br>학생 화면에서 확인하세요.</p></section>
+</div>
+</div>
+<div class="footer-bottom"><div class="shell"><span>KYUNGDONG UNIVERSITY · CAMPUS DINING</span><p>소프트웨어개발 과제용 시제품 · 예약 시간과 수량은 과제 설정이며 혼잡도는 수령 기록 기반 예상 지표입니다.</p></div></div>
+</footer>
+</body></html>

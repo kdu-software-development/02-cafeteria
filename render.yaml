@@ -7,5 +7,6 @@ services:
     startCommand: gunicorn --bind 0.0.0.0:$PORT wsgi:app
     healthCheckPath: /healthz
     envVars:
-      - key: CAFETERIA_SECRET_KEY
+      - key: SECRET_KEY
         generateValue: true
+

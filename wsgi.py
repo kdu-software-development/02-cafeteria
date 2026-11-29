@@ -1,8 +1,12 @@
-from app import create_app
-from database import seed_demo
+import os
 
-app = create_app({"SESSION_COOKIE_SECURE": True})
-seed_demo(app.config["DATABASE"])
+os.environ.setdefault("CAFETERIA_PUBLIC_URL", os.environ.get("RENDER_EXTERNAL_URL", ""))
+
+from app import app
+from init_db import create_database
+
+app.config["SESSION_COOKIE_SECURE"] = True
+create_database()
 
 
 @app.get("/healthz")

@@ -3,3 +3,6 @@ __pycache__/
 *.secret
 *.db-journal
 verification/
+
+instance/
+*_검증결과.json
